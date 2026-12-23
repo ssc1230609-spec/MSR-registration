@@ -42,7 +42,11 @@ parser.add_argument('--subj-test', default="",
 parser.add_argument('--vol-path', default="",
                     help='path to cross modality volume')
 parser.add_argument('--seg-path', default="",
-                    help='path to cross modality segmentation')
+                    help='CT guidance masks: <subject>.nii.gz')
+parser.add_argument('--moving-seg-path',
+                    help='Moving evaluation labels (MRI for mr>ct): <subject>.nii.gz')
+parser.add_argument('--fixed-seg-path',
+                    help='Fixed evaluation labels (CT for mr>ct), default: --seg-path')
 parser.add_argument('--load-model', required=True, help='optional model file to initialize with')
 parser.add_argument('--model', type=str, default=None,
                     help='If you only load model params in load-model, you have to specify a model first')
@@ -86,6 +90,17 @@ parser.add_argument('--use-local-rigid', action='store_true', help='enable local
 parser.add_argument('--num-vertebrae', type=int, default=4, help='number of vertebrae for local rigid registration')
 
 args = parser.parse_args()
+score_labels = bool(args.moving_seg_path)
+if args.fixed_seg_path and not score_labels:
+    parser.error('--fixed-seg-path requires --moving-seg-path')
+if score_labels:
+    if not args.fixed_seg_path and args.mode != 'mr>ct':
+        parser.error('Specify both evaluation label directories for other registration directions')
+    args.fixed_seg_path = args.fixed_seg_path or args.seg_path
+    if not args.fixed_seg_path or os.path.realpath(args.moving_seg_path) == os.path.realpath(args.fixed_seg_path):
+        parser.error('Scoring requires separate moving and fixed label directories')
+if not args.seg_path and not args.fixed_seg_path:
+    parser.error('Provide --seg-path for CT masks or --fixed-seg-path with paired labels')
 bidir = args.bidir
 
 # load and prepare data
@@ -93,7 +108,7 @@ with open(args.subj_test, 'rb') as file:
     test_subject = pickle.load(file)
 
 data_example = vxm.py.utils.load_volfile(
-    args.seg_path + test_subject[0] + '.nii.gz')
+    os.path.join(args.seg_path or args.fixed_seg_path, test_subject[0] + '.nii.gz'))
 inshape = tuple([int(old_size * args.scale) for old_size in data_example.shape])
 labels_in = np.unique(data_example)
 
@@ -164,7 +179,6 @@ if test_subject is not None:
 
     test_vol_moving = [os.path.join(args.vol_path, item + f"_{first_mod}.nii.gz") for item in test_subject]
     test_vol_fixed = [os.path.join(args.vol_path, item + f"_{second_mod}.nii.gz") for item in test_subject]
-    test_seg = [os.path.join(args.seg_path, item + f".nii.gz") for item in test_subject]
     model.eval()
     transform_model = SpatialTransformer(inshape, mode='nearest')  # STN
     transform_model.to(device)
@@ -176,7 +190,8 @@ if test_subject is not None:
     warped_seg_dir = os.path.join(args.output_dir, 'warped_labels')
     os.makedirs(warped_dir, exist_ok=True)
     os.makedirs(flow_dir, exist_ok=True)
-    os.makedirs(warped_seg_dir, exist_ok=True)
+    if score_labels:
+        os.makedirs(warped_seg_dir, exist_ok=True)
     
 
     dice_means = []
@@ -193,17 +208,29 @@ if test_subject is not None:
             moving, moving_affine = vxm.py.utils.load_volfile(test_vol_moving[idx], add_batch_axis=True, np_var='vol',
                                                add_feat_axis=add_feat_axis, resize_factor=args.scale, ret_affine=True)
             moving = utils.minmax_norm(moving)
-            moving_seg = vxm.py.utils.load_volfile(test_seg[idx], add_batch_axis=True,
-                                                   np_var='seg', add_feat_axis=add_feat_axis, resize_factor=args.scale)
-
             fixed, fixed_affine = vxm.py.utils.load_volfile(test_vol_fixed[idx], add_batch_axis=True, np_var='vol',
                                               add_feat_axis=add_feat_axis, resize_factor=args.scale, ret_affine=True)
             fixed = utils.minmax_norm(fixed)
-            fixed_seg = vxm.py.utils.load_volfile(test_seg[idx], add_batch_axis=True,
-                                                  np_var='seg', add_feat_axis=add_feat_axis, resize_factor=args.scale)
 
-            moving_seg = src_generators.split_seg_global(moving_seg, labels_in)
-            fixed_seg = src_generators.split_seg_global(fixed_seg, labels_in)
+            filename = test_subject[idx] + '.nii.gz'
+            seg_options = dict(add_batch_axis=True, np_var='seg', add_feat_axis=add_feat_axis,
+                               resize_factor=args.scale)
+            if args.use_local_rigid:
+                # Keep the original CT guidance separate from the moving evaluation label.
+                guide_path = os.path.join(args.seg_path or args.fixed_seg_path, filename)
+                guide_seg = vxm.py.utils.load_volfile(guide_path, **seg_options)
+                guide_seg = src_generators.split_seg_global(guide_seg, labels_in)
+            if score_labels:
+                moving_path = os.path.join(args.moving_seg_path, filename)
+                fixed_path = os.path.join(args.fixed_seg_path, filename)
+                if os.path.samefile(moving_path, fixed_path):
+                    raise ValueError(f'{filename}: moving and fixed labels must be separate files')
+                if args.use_local_rigid and args.mode == 'mr>ct' and os.path.samefile(moving_path, guide_path):
+                    raise ValueError(f'{filename}: MRI evaluation labels cannot serve as CT guidance')
+                moving_seg = vxm.py.utils.load_volfile(moving_path, **seg_options)
+                fixed_seg = vxm.py.utils.load_volfile(fixed_path, **seg_options)
+                moving_seg = src_generators.split_seg_global(moving_seg, labels_in)
+                fixed_seg = src_generators.split_seg_global(fixed_seg, labels_in)
 
             # Infer
             input_moving = torch.from_numpy(moving).to(device).float().permute(0, 4, 1, 2, 3)
@@ -211,8 +238,8 @@ if test_subject is not None:
             
             # 准备椎骨掩码（如果使用局部刚性配准）
             if args.use_local_rigid:
-                input_seg = torch.from_numpy(moving_seg).to(device).float().permute(0, 4, 1, 2, 3)
-                src_mask = torch.argmax(input_seg, dim=1, keepdim=False)
+                input_guide = torch.from_numpy(guide_seg).to(device).float().permute(0, 4, 1, 2, 3)
+                src_mask = torch.argmax(input_guide, dim=1, keepdim=False)
             else:
                 src_mask = None
             
@@ -229,36 +256,38 @@ if test_subject is not None:
                 memory_cached = torch.cuda.max_memory_reserved()
                 Gb_consumed = memory_cached / 1e9
             moved = ret_dict['moved_vol']
-            # 优先使用pos_flow（包含局部刚性变形），否则使用preint_flow
-            warp = ret_dict.get('pos_flow', ret_dict['preint_flow'])
+            warp = ret_dict['pos_flow']
 
-            # Warp the moving segment
-            input_seg = torch.from_numpy(moving_seg).to(device).float().permute(0, 4, 1, 2, 3)
-            warped_seg = transform_model(input_seg, warp).squeeze()
+            if score_labels:
+                # Warp the moving segment
+                input_seg = torch.from_numpy(moving_seg).to(device).float().permute(0, 4, 1, 2, 3)
+                warped_seg = transform_model(input_seg, warp).squeeze()
 
-            # Dice
-            overlap = vxm.py.utils.dice(np.argmax(warped_seg.cpu().numpy(), axis=0),
-                                        np.argmax(fixed_seg, axis=-1).squeeze(), include_zero=True)
-            current_dice = np.mean(overlap[label_ignore.cpu().numpy()] * 100)
-            dice_means.append(current_dice)
-            anatomical_dice.append(overlap[label_ignore.cpu().numpy()])
+                # Dice
+                overlap = vxm.py.utils.dice(np.argmax(warped_seg.cpu().numpy(), axis=0),
+                                            np.argmax(fixed_seg, axis=-1).squeeze(), include_zero=True)
+                current_dice = np.mean(overlap[label_ignore.cpu().numpy()] * 100)
+                dice_means.append(current_dice)
+                anatomical_dice.append(overlap[label_ignore.cpu().numpy()])
+
+                # 95% Hausdorff distance
+                warped_seg_np = warped_seg.cpu().permute(1, 2, 3, 0).numpy()
+                fixed_seg_np = fixed_seg.squeeze()
+                HD95_per_label = []
+                for label_idx in np.where(~np.isin(labels_in, args.ignore_label))[0]:
+                    HD95_each = utils.hausdorff_distance(warped_seg_np[..., label_idx],
+                                                         fixed_seg_np[..., label_idx], percentage=95)
+                    HD95_per_label.append(HD95_each)
+                HD95.append(np.mean(HD95_per_label))
 
             # |J|<0
             minus_ratio = utils.negative_jacobin(warp[0].permute(1, 2, 3, 0).cpu().numpy())
             Jacobian_ratio.append(minus_ratio)
             
             # Print current sample results
-            print(f"Dice: {current_dice:.2f}%, |J|<0: {minus_ratio*100:.4f}%")
+            score_text = f"Dice: {current_dice:.2f}%, " if score_labels else ""
+            print(f"{score_text}|J|<0: {minus_ratio*100:.4f}%")
 
-            # 95% Hausdorff distance
-            warped_seg_np = warped_seg.cpu().permute(1, 2, 3, 0).numpy()
-            fixed_seg_np = fixed_seg.squeeze()
-            HD95_per_label = []
-            for label_idx in np.where(~np.isin(labels_in, args.ignore_label))[0]:
-                HD95_each = utils.hausdorff_distance(warped_seg_np[..., label_idx],
-                                                     fixed_seg_np[..., label_idx], percentage=95)
-                HD95_per_label.append(HD95_each)
-            HD95.append(np.mean(HD95_per_label))
             # Calculating inference time
             if idx > 0:
                 infer_time.append(duration)
@@ -278,34 +307,37 @@ if test_subject is not None:
             flow_filename = os.path.join(flow_dir, f'{subject_name}_{first_mod}_to_{second_mod}_flow.nii.gz')
             nib.save(flow_img, flow_filename)
             
-            # Save warped label (convert from one-hot to label indices)
-            warped_seg_label = np.argmax(warped_seg.cpu().numpy(), axis=0).astype(np.uint8)
-            warped_seg_img = nib.Nifti1Image(warped_seg_label, affine=fixed_affine)
-            warped_seg_filename = os.path.join(warped_seg_dir, f'{subject_name}_{first_mod}_to_{second_mod}_warped_label.nii.gz')
-            nib.save(warped_seg_img, warped_seg_filename)
-            
+            if score_labels:
+                # Save warped label (convert from one-hot to label indices)
+                warped_seg_label = np.argmax(warped_seg.cpu().numpy(), axis=0).astype(np.uint8)
+                warped_seg_img = nib.Nifti1Image(warped_seg_label, affine=fixed_affine)
+                warped_seg_filename = os.path.join(warped_seg_dir, f'{subject_name}_{first_mod}_to_{second_mod}_warped_label.nii.gz')
+                nib.save(warped_seg_img, warped_seg_filename)
+
             print(f'Saved: {warped_filename}')
             print(f'Saved: {flow_filename}')
-            print(f'Saved: {warped_seg_filename}')
-
-    anatomical_dice = np.stack(anatomical_dice)
-    anatomical_dice_mean = anatomical_dice.mean(axis=0)
-    anatomical_dice_std = anatomical_dice.std(axis=0)
-
+            if score_labels:
+                print(f'Saved: {warped_seg_filename}')
 
     # Format results
     results_text = []
     results_text.append('=' * 60)
     results_text.append('EVALUATION RESULTS')
     results_text.append('=' * 60)
-    results_text.append(f'Average Dice:              {np.mean(dice_means):.2f} ± {np.std(dice_means):.2f}%')
+    if score_labels:
+        anatomical_dice = np.stack(anatomical_dice)
+        anatomical_dice_mean = anatomical_dice.mean(axis=0)
+        anatomical_dice_std = anatomical_dice.std(axis=0)
+        results_text.append(f'Average Dice:              {np.mean(dice_means):.2f} ± {np.std(dice_means):.2f}%')
+        results_text.append(f'HD95:                      {np.mean(HD95):.2f} ± {np.std(HD95):.2f} mm')
+        results_text.append(f'Anatomical Dice (mean):    {anatomical_dice_mean}')
+        results_text.append(f'Anatomical Dice (std):     {anatomical_dice_std}')
+    else:
+        results_text.append('Dice and HD95 skipped: no independent moving evaluation labels.')
     results_text.append(f'|J| < 0 percentage:        {np.mean(Jacobian_ratio)*100:.4f} ± {np.std(Jacobian_ratio)*100:.4f}%')
-    results_text.append(f'HD95:                      {np.mean(HD95):.2f} ± {np.std(HD95):.2f} mm')
     results_text.append(f'Inference time:            {np.mean(infer_time):.4f} ± {np.std(infer_time):.4f} s')
     results_text.append(f'Memory occupation:         {Gb_consumed:.4f} GB')
     results_text.append(f'Model parameters:          {total_params / 1e6:.2f} M')
-    results_text.append(f'Anatomical Dice (mean):    {anatomical_dice_mean}')
-    results_text.append(f'Anatomical Dice (std):     {anatomical_dice_std}')
     results_text.append('=' * 60)
     
     # Print to console

@@ -88,7 +88,11 @@ parser.add_argument('--subj-test', default="",
 parser.add_argument('--vol-path', default="",
                     help='path to cross modality volume')
 parser.add_argument('--seg-path', default="",
-                    help='path to cross modality segmentation')
+                    help='CT masks for guidance and training: <subject>.nii.gz')
+parser.add_argument('--moving-seg-path',
+                    help='Moving evaluation labels (MRI for mr>ct): <subject>.nii.gz')
+parser.add_argument('--fixed-seg-path',
+                    help='Fixed evaluation labels (CT for mr>ct), default: --seg-path')
 parser.add_argument('--same_subject',action='store_true',help='spine should be in the same subject')
 parser.add_argument('--model-dir', default='models',
                     help='model output directory (default: models)')
@@ -154,6 +158,15 @@ parser.add_argument('--num-vertebrae', type=int, default=4, help='number of vert
 
 
 args = parser.parse_args()
+score_labels = bool(args.moving_seg_path)
+if args.fixed_seg_path and not score_labels:
+    parser.error('--fixed-seg-path requires --moving-seg-path')
+if score_labels:
+    if not args.fixed_seg_path and args.mode != 'mr>ct':
+        parser.error('Specify both evaluation label directories for other registration directions')
+    args.fixed_seg_path = args.fixed_seg_path or args.seg_path
+    if not args.fixed_seg_path or os.path.realpath(args.moving_seg_path) == os.path.realpath(args.fixed_seg_path):
+        parser.error('Scoring requires separate moving and fixed label directories')
 bidir = args.bidir
 
 @contextmanager
@@ -169,11 +182,15 @@ with open(args.subj_train, 'rb') as file:
     train_subject = pickle.load(file)
 with open(args.subj_val, 'rb') as file:
     val_subject = pickle.load(file)
-with open(args.subj_test, 'rb') as file:
-    test_subject = pickle.load(file)
+test_subject = None
+if args.subj_test and score_labels:
+    with open(args.subj_test, 'rb') as file:
+        test_subject = pickle.load(file)
+elif args.subj_test:
+    print('Skipping post-training Dice: no independent moving evaluation labels.')
 
 data_example = vxm.py.utils.load_volfile(
-    args.seg_path + train_subject[0] + '.nii.gz')
+    os.path.join(args.seg_path, train_subject[0] + '.nii.gz'))
 inshape = tuple([int(old_size * args.scale) for old_size in data_example.shape])#缩放后的形状
 labels_in = np.unique(data_example)#获取分割标签中的标签值[0,1,2,3,4] 0是背景，1-4分别是C1-C4椎骨的标签
 
@@ -252,8 +269,6 @@ elif args.model == 'mm-feat':
     # 更新局部刚性配准配置
     config.use_local_rigid = args.use_local_rigid
     config.num_vertebrae = args.num_vertebrae
-    config.rigid_flow_weight = args.rigid_flow_weight
-    config.deform_flow_weight = args.deform_flow_weight
     model = TransMorph.MambaMorphFeat(config)
     if args.load_model:
         model.load_state_dict(torch.load(args.load_model))
@@ -269,8 +284,6 @@ elif args.model == 'mm-swin-feat':
     # 局部刚性配准配置
     config.use_local_rigid = args.use_local_rigid
     config.num_vertebrae = args.num_vertebrae
-    config.rigid_flow_weight = args.rigid_flow_weight
-    config.deform_flow_weight = args.deform_flow_weight
     model = TransMorph.MambaMorphSwinFeat(config)
     if args.load_model:
         model.load_state_dict(torch.load(args.load_model))
@@ -286,8 +299,6 @@ if nb_gpus > 1:
 
 # prepare the model for training and send to device
 model.to(device)
-transform_model = SpatialTransformer(inshape, mode='bilinear')  # STN
-transform_model.to(device)
 
 # prepare image loss
 if args.image_loss == 'ncc':
@@ -405,22 +416,16 @@ for epoch in range(args.initial_epoch, args.epochs):
         with conditional_autocast(not args.no_amp):
             if args.use_local_rigid:
                 ret_dict = model(*inputs, source_mask=src_mask, return_pos_flow=True, return_feature=True)
-                warped_vol = ret_dict['moved_vol']
-                preint_flow = ret_dict['preint_flow']
-                pos_flow = ret_dict['pos_flow']
             else:
                 ret_dict = model(*inputs, return_pos_flow=True, return_feature=True)
-                warped_vol = ret_dict['moved_vol']
-                preint_flow = ret_dict['preint_flow']
-                pos_flow = ret_dict['pos_flow']
-            # warped_vol, preint_flow, pos_flow = model(*inputs, return_both_flow=True)
-            warped_label = transform_model(src_label, pos_flow)#变形后的标签
-            # y_pred = (warped_label, preint_flow)#与y_true对应，tgt_label和zero_flow
+            warped_vol = ret_dict['moved_vol']
+            # Grad regularizes the same final field used to sample the moving image.
+            pos_flow = ret_dict['pos_flow']
             if bidir:
                 warped_target = ret_dict['moved_target']  # 双向模式下的反向配准图像
-                y_pred = (warped_vol, warped_target, preint_flow)
+                y_pred = (warped_vol, warped_target, pos_flow)
             else:
-                y_pred = (warped_vol, preint_flow)
+                y_pred = (warped_vol, pos_flow)
             loss = 0
             loss_list = []
             per_loss = torch.zeros([args.batch_size], device=device)
@@ -517,21 +522,16 @@ for epoch in range(args.initial_epoch, args.epochs):
                 
                 if args.use_local_rigid:
                     ret_dict = model(*inputs, source_mask=src_mask, return_pos_flow=True)
-                    warped_vol = ret_dict['moved_vol']
-                    preint_flow = ret_dict['preint_flow']
-                    pos_flow = ret_dict['pos_flow']
                 else:
                     ret_dict = model(*inputs, return_pos_flow=True)
-                    warped_vol = ret_dict['moved_vol']
-                    preint_flow = ret_dict['preint_flow']
-                    pos_flow = ret_dict['pos_flow']
-                warped_label = transform_model(src_label, pos_flow)
-                # y_pred = (warped_label, preint_flow)
+                warped_vol = ret_dict['moved_vol']
+                # Grad regularizes the same final field used to sample the moving image.
+                pos_flow = ret_dict['pos_flow']
                 if bidir:
                     warped_target = ret_dict['moved_target']  # 双向模式下的反向配准图像
-                    y_pred = (warped_vol, warped_target, preint_flow)
+                    y_pred = (warped_vol, warped_target, pos_flow)
                 else:
-                    y_pred = (warped_vol, preint_flow)
+                    y_pred = (warped_vol, pos_flow)
                 # calculate total loss
                 loss_val = 0
                 loss_list_val = []
@@ -664,11 +664,9 @@ if test_subject is not None:
 
     test_vol_moving = [os.path.join(args.vol_path, item + f"_{first_mod}.nii.gz") for item in test_subject]
     test_vol_fixed = [os.path.join(args.vol_path, item + f"_{second_mod}.nii.gz") for item in test_subject]
-    test_seg = [os.path.join(args.seg_path, item + f".nii.gz") for item in test_subject]
     # Use same subject pairing (mr->ct for each subject)
     print("第一个模态名字", test_vol_moving)
     print("第二个模态名字", test_vol_fixed)
-    print("相同受试者分割标签名字", test_seg * 2)
     # Prepare the model
     if args.model == 'vm':
         model = networks.VxmDense.load(os.path.join(model_dir, 'min_train.pt'), device)
@@ -687,14 +685,26 @@ if test_subject is not None:
             moving = vxm.py.utils.load_volfile(test_vol_moving[idx], add_batch_axis=True, np_var='vol',
                                                add_feat_axis=add_feat_axis, resize_factor=args.scale)
             moving = utils.minmax_norm(moving)
-            moving_seg = vxm.py.utils.load_volfile(test_seg[idx], add_batch_axis=True,
-                                                   np_var='seg', add_feat_axis=add_feat_axis, resize_factor=args.scale)
             fixed = vxm.py.utils.load_volfile(test_vol_fixed[idx], add_batch_axis=True, np_var='vol',
                                               add_feat_axis=add_feat_axis, resize_factor=args.scale)
             fixed = utils.minmax_norm(fixed)
-            fixed_seg = vxm.py.utils.load_volfile(test_seg[idx], add_batch_axis=True,
-                                                  np_var='seg', add_feat_axis=add_feat_axis, resize_factor=args.scale)
 
+            filename = test_subject[idx] + '.nii.gz'
+            seg_options = dict(add_batch_axis=True, np_var='seg', add_feat_axis=add_feat_axis,
+                               resize_factor=args.scale)
+            if args.use_local_rigid:
+                # Keep the original CT guidance separate from the moving evaluation label.
+                guide_path = os.path.join(args.seg_path or args.fixed_seg_path, filename)
+                guide_seg = vxm.py.utils.load_volfile(guide_path, **seg_options)
+                guide_seg = src_generators.split_seg_global(guide_seg, labels_in)
+            moving_path = os.path.join(args.moving_seg_path, filename)
+            fixed_path = os.path.join(args.fixed_seg_path, filename)
+            if os.path.samefile(moving_path, fixed_path):
+                raise ValueError(f'{filename}: moving and fixed labels must be separate files')
+            if args.use_local_rigid and args.mode == 'mr>ct' and os.path.samefile(moving_path, guide_path):
+                raise ValueError(f'{filename}: MRI evaluation labels cannot serve as CT guidance')
+            moving_seg = vxm.py.utils.load_volfile(moving_path, **seg_options)
+            fixed_seg = vxm.py.utils.load_volfile(fixed_path, **seg_options)
             moving_seg = src_generators.split_seg_global(moving_seg, labels_in)
             fixed_seg = src_generators.split_seg_global(fixed_seg, labels_in)
 
@@ -704,8 +714,8 @@ if test_subject is not None:
             # predict
             # moved, warp = model(input_moving, input_fixed, registration=True)
             if args.use_local_rigid:
-                input_seg = torch.from_numpy(moving_seg).to(device).float().permute(0, 4, 1, 2, 3)
-                src_mask = torch.argmax(input_seg, dim=1, keepdim=False)
+                input_guide = torch.from_numpy(guide_seg).to(device).float().permute(0, 4, 1, 2, 3)
+                src_mask = torch.argmax(input_guide, dim=1, keepdim=False)
                 ret_dict = model(input_moving, input_fixed, source_mask=src_mask, return_pos_flow=True)
                 moved = ret_dict['moved_vol']
                 warp = ret_dict['pos_flow']
